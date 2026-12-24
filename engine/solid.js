@@ -1,0 +1,29 @@
+// Where the camera may not go: a half-metre map of everything solid, one bit per cell.
+const LO = [-94, -112, -102], NC = [94, 104, 116];                                // coarse grid (2 m) with the free room around each cell centre
+export const BOX = { x0: -84, y0: -110, z0: -92, nx: 336, ny: 400, nz: 448, s: .5 };
+export class Solid {
+  constructor(bits, room) { this.b = bits; this.c = room; }
+  room(x, y, z) { const i = Math.floor((x - LO[0]) / 2), j = Math.floor((y - LO[1]) / 2), k = Math.floor((z - LO[2]) / 2); if (i < 0 || j < 0 || k < 0 || i >= NC[0] || j >= NC[1] || k >= NC[2]) return 0; return this.c[(k * NC[1] + j) * NC[0] + i] / 20 - Math.hypot(x - LO[0] - 2 * i - 1, y - LO[1] - 2 * j - 1, z - LO[2] - 2 * k - 1); }
+  static async load(url) { const get = async u => { const r = await fetch(u); if (!r.ok) throw new Error('Could not load ' + u); const z = new Uint8Array(await r.arrayBuffer()); return z[0] == 31 && z[1] == 139 ? new Uint8Array(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()) : z; }; return new Solid(...await Promise.all([get(url), get(String(url).replace('solid-', 'room-'))])); }
+  at(i, j, k) { const { nx, ny, nz } = BOX; if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) return 0; const o = (k * ny + j) * nx + i; return this.b[o >> 3] >> (o & 7) & 1; }
+  hit(x, y, z, r = .5) {                                                       // does a ball touch anything?
+    if (this.room(x, y, z) > r) return false;
+    const { x0, y0, z0, s } = BOX, X = (x - x0) / s, Y = (y - y0) / s, Z = (z - z0) / s, R = r / s; for (let k = Math.floor(Z - R); k <= Z + R; k++) for (let j = Math.floor(Y - R); j <= Y + R; j++) for (let i = Math.floor(X - R); i <= X + R; i++) if (this.at(i, j, k)) { const dx = Math.max(i - X, 0, X - i - 1), dy = Math.max(j - Y, 0, Y - j - 1), dz = Math.max(k - Z, 0, Z - k - 1); if (dx * dx + dy * dy + dz * dz < R * R) return true; } return false;
+  }
+  ray(p, d, max = 500) { for (let t = .6; t < max; t += t < 60 ? .3 : .45) { const { x0, y0, z0, s } = BOX; if (this.at(Math.floor((p.x + d.x * t - x0) / s), Math.floor((p.y + d.y * t - y0) / s), Math.floor((p.z + d.z * t - z0) / s))) return t; } return 0; }
+  clear(a, b, r = .7) { const L = a.distanceTo(b); for (let t = 0; ;) { const u = L ? Math.min(1, t / L) : 1, x = a.x + (b.x - a.x) * u, y = a.y + (b.y - a.y) * u, z = a.z + (b.z - a.z) * u, m = this.room(x, y, z); if (m <= r && this.hit(x, y, z, r)) return false; if (u >= 1) return true; t += Math.max(.3, m - r); } }
+  // way through open air from a to b (A* on 2 m cells, then pulled tight)
+  way(a, b) {
+    if (this.clear(a, b)) return [a, b]; if (this.room(b.x, b.y, b.z) < this.room(a.x, a.y, a.z)) return this.seek(b, a)?.reverse() || null; return this.seek(a, b);   // start from the tighter place: far fewer steps
+  }
+  seek(a, b) {
+    const S = 2, lo = LO, n = NC, id = (i, j, k) => (k * n[1] + j) * n[0] + i, cell = p => [p.x, p.y, p.z].map((v, i) => Math.min(n[i] - 1, Math.max(0, Math.floor((v - lo[i]) / S)))), cen = (i, j, k) => [lo[0] + (i + .5) * S, lo[1] + (j + .5) * S, lo[2] + (k + .5) * S];
+    const small = new Map(), free = (i, j, k) => { const o = id(i, j, k); if (this.c[o] >= 12) return true; let v = small.get(o); if (v === undefined) { v = !this.hit(...cen(i, j, k), .6); small.set(o, v); } return v; }, roomy = (i, j, k) => this.c[id(i, j, k)] >= 48, V = a.constructor, at = c => new V(...cen(...c));
+    const open = (c, p) => { let best = null, bd = 1e9; for (const r of [2, 5]) { for (let i = -r; i <= r; i++) for (let j = -r; j <= r; j++) for (let k = -r; k <= r; k++) { const q = [c[0] + i, c[1] + j, c[2] + k]; if (!q.every((v, m) => v >= 0 && v < n[m]) || !free(...q)) continue; const w = at(q), d = w.distanceTo(p) + (roomy(...q) ? 0 : 1.5); if (d < bd && this.clear(p, w, .5)) { bd = d; best = q; } } if (best) return best; } return null; };
+    const A = open(cell(a), a), B = open(cell(b), b); if (!A || !B) return null; const goal = id(...B), G = new Map([[id(...A), 0]]), from = new Map(), done = new Set(), H = [], h = (i, j, k) => 2 * Math.hypot(i - B[0], j - B[1], k - B[2]);
+    const push = e => { let i = H.push(e) - 1; while (i) { const p = (i - 1) >> 1; if (H[p][0] <= e[0]) break; H[i] = H[p]; i = p; } H[i] = e; }, pop = () => { const t = H[0], e = H.pop(); if (H.length) { let i = 0; for (;;) { let c = 2 * i + 1; if (c >= H.length) break; if (c + 1 < H.length && H[c + 1][0] < H[c][0]) c++; if (H[c][0] >= e[0]) break; H[i] = H[c]; i = c; } H[i] = e; } return t; };
+    push([h(...A), ...A]); let ok = false, steps = 0; while (H.length && steps++ < 400000) { const [, i, j, k] = pop(), o = id(i, j, k); if (done.has(o)) continue; done.add(o); if (o == goal) { ok = true; break; } const g = G.get(o); for (let x = -1; x < 2; x++) for (let y = -1; y < 2; y++) for (let z = -1; z < 2; z++) { if (!x && !y && !z) continue; const X = i + x, Y = j + y, Z = k + z; if (X < 0 || Y < 0 || Z < 0 || X >= n[0] || Y >= n[1] || Z >= n[2]) continue; const q = id(X, Y, Z); if (done.has(q) || !free(X, Y, Z)) continue; if (!(roomy(X, Y, Z) && roomy(i, j, k)) && !this.clear(at([i, j, k]), at([X, Y, Z]), .55)) continue; const c = g + Math.hypot(x, y * 1.25, z) * (roomy(X, Y, Z) ? 1 : 1.9); if (c < (G.get(q) ?? 1e9)) { G.set(q, c); from.set(q, o); push([c + h(X, Y, Z), X, Y, Z]); } } }
+    if (!ok) return null; const P = [b]; for (let o = goal; o !== undefined; o = from.get(o)) { const i = o % n[0], j = Math.floor(o / n[0]) % n[1], k = Math.floor(o / n[0] / n[1]); P.push(new V(...cen(i, j, k))); } P.push(a); P.reverse();
+    const Q = [P[0]]; let i = 0; while (i < P.length - 1) { let j = Math.min(P.length - 1, i + 60); while (j > i + 1 && !this.clear(P[i], P[j], j - i > 3 ? 2 : .55)) j--; Q.push(P[j]); i = j; } return Q;
+  }
+}
